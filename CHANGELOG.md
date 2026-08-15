@@ -1,3 +1,6 @@
+## [0.6.0]
+* Base the runtime image on FlareSolverr and consolidate the example Compose services with configurable host ports.
+
 ## [0.5.2]
 * Run configurable app setup/up/down commands directly from the daemon without modifying the optional user-managed `apps.sh` hook.
 

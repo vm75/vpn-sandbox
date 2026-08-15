@@ -9,8 +9,9 @@ RUN wget -qO- "https://github.com/3proxy/3proxy/archive/refs/tags/${THREEPROXY_V
     && make -f Makefile.Linux PLUGINS=
 
 # Stage 2: Create the runtime image
-FROM python:3.11-slim-bookworm AS runtime
+FROM ghcr.io/flaresolverr/flaresolverr:latest AS runtime
 
+USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
     iproute2 iptables procps dnsutils inotify-tools openvpn wireguard-tools libpcre2-8-0 libssl3 net-tools \
     && apt-get clean && rm -rf /var/lib/apt/lists/*

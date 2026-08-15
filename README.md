@@ -25,9 +25,9 @@ Adjust host paths and ports in [`compose.yml.example`](compose.yml.example), the
 podman compose -f compose.yml.example up -d
 ```
 
-The example includes VPN Sandbox and a FlareSolverr sidecar sharing the VPN service network. Remove the sidecar and its extra ports if they are not needed. The example uses the published image `vm75/vpn-sandbox`; build locally with `make build` when developing.
+The published image includes FlareSolverr and the example exposes its service port alongside VPN Sandbox. Host ports for the management UI, proxies, and integrated services can be set through the `VPN_*_PORT` environment variables. The example uses the published image `vm75/vpn-sandbox:latest`; build locally with `make build` when developing.
 
-The management UI is available at `http://<host>:9080` with the example mapping. The container listens on port `80`; HTTP proxy and SOCKS5 proxy ports are `3128` and `1080`.
+The management UI is available at `http://<host>:9080` with the example mapping. The container listens on port `80`; HTTP proxy and SOCKS5 proxy ports are `3128` and `1080`. FlareSolverr is available at port `8191`.
 
 ## Run a local image
 
