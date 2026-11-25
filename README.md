@@ -80,6 +80,7 @@ VPN Sandbox is licensed under the MIT License. See [`LICENSE`](LICENSE). License
 [license_url]: https://github.com/vm75/vpn-sandbox/blob/main/LICENSE
 [build_url]: https://github.com/vm75/vpn-sandbox/actions
 [tag_url]: https://hub.docker.com/r/vm75/vpn-sandbox/tags
+[hub_url]: https://hub.docker.com/r/vm75/vpn-sandbox
 [License]: https://img.shields.io/badge/license-MIT-blue.svg
 [Build]: https://img.shields.io/github/actions/workflow/status/vm75/vpn-sandbox/.github/workflows/ci.yml?branch=main
 [Version]: https://img.shields.io/docker/v/vm75/vpn-sandbox/latest?arch=amd64&sort=semver&color=066da5
