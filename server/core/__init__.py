@@ -46,7 +46,7 @@ SHUTDOWN = signal.SIGTERM
 VPN_UP = real_time_signal(1)
 VPN_DOWN = real_time_signal(2)
 
-Version = "dev"
+Version = os.getenv("VERSION") or "dev"
 
 def init_core(data_dir, app_mode):
     global DataDir, ConfigDir, VarDir, ServerPidFile, AppScript, HostGateway
