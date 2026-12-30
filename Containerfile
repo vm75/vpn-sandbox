@@ -24,6 +24,9 @@ RUN pip install --no-cache-dir -r /opt/vpn-sandbox/requirements.txt
 COPY server /opt/vpn-sandbox
 COPY vpn-sandbox.png /opt/vpn-sandbox/static/assets/
 
+ARG VERSION=dev
+ENV VERSION=${VERSION}
+
 RUN addgroup --system openvpn && adduser root openvpn && mkdir -p /data
 
 VOLUME ["/data"]
