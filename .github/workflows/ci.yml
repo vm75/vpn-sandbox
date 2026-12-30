@@ -1,106 +1,229 @@
-name: Build, Publish Container Image, and Tag Repository
+name: CI
 
 on:
-  push:
+  pull_request:
     branches:
-      - main # Monitor only the main branch
-    paths:
-      - 'CHANGELOG.md' # Trigger on changes to the CHANGELOG file
-  workflow_dispatch: # Allow manual triggering of the workflow
+      - main
+  workflow_dispatch:
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-publish-tag:
-    name: Build and Publish Container Image with Auto-Tagging
+  changes:
+    name: Detect changed files
     runs-on: ubuntu-latest
-    permissions:
-      packages: write
-      contents: write
-      attestations: write
-      id-token: write
+    outputs:
+      server: ${{ steps.filter.outputs.server }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+      container: ${{ steps.filter.outputs.container }}
+      workflow: ${{ steps.filter.outputs.workflow }}
+      version: ${{ steps.filter.outputs.version }}
     steps:
-      - name: Check out the repository
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        run: |
+          server=false
+          frontend=false
+          container=false
+          workflow=false
+          version=false
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            server=true
+            frontend=true
+            container=true
+            workflow=true
+            version=true
+          else
+            changed_files=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
+            echo "Changed files:"
+            echo "$changed_files"
+
+            while IFS= read -r file; do
+              [[ -z "$file" ]] && continue
+              case "$file" in
+                server/static/*)
+                  frontend=true
+                  container=true
+                  ;;
+                server/*)
+                  server=true
+                  container=true
+                  ;;
+                Containerfile|usr/*|vpn-sandbox.png|.dockerignore)
+                  container=true
+                  ;;
+                .github/workflows/*)
+                  workflow=true
+                  ;;
+                CHANGELOG.md)
+                  version=true
+                  ;;
+              esac
+            done <<< "$changed_files"
+          fi
+
+          {
+            echo "server=$server"
+            echo "frontend=$frontend"
+            echo "container=$container"
+            echo "workflow=$workflow"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "server=$server frontend=$frontend container=$container workflow=$workflow version=$version"
+
+  server-tests:
+    name: Server tests
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Extract version from the changelog
-        id: get_version
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: server/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r server/requirements.txt
+
+      - name: Syntax check
+        run: python3 -m compileall -q server
+
+      - name: Run unit tests
+        working-directory: server
+        run: python3 -m unittest discover .
+
+  frontend-checks:
+    name: Frontend checks
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check loader script syntax
+        run: node --check server/static/utils/component-load.js
+
+      - name: Verify Vue SFC export convention
+        shell: bash
         run: |
-          version=$(head -n 1 CHANGELOG.md | sed 's/.*\[\(.*\)\].*/\1/')
-          if [[ -z "$version" ]]; then
-            echo "Error: Version not found in the changelog."
-            exit 1
-          fi
-          echo "Extracted version: $version"
-          # Parse major and minor versions
-          major=$(echo "$version" | cut -d. -f1)
-          minor=$(echo "$version" | cut -d. -f1,2)
-          echo "major=$major" >> $GITHUB_ENV
-          echo "minor=$minor" >> $GITHUB_ENV
-          echo "version=$version" >> $GITHUB_ENV
+          failed=0
+          while IFS= read -r file; do
+            if ! grep -q "export default" "$file"; then
+              echo "Missing 'export default' in $file"
+              failed=1
+            fi
+          done < <(find server/static/components -type f -name '*.vue' | sort)
+          exit "$failed"
 
-      - name: Log in to image registry
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+  container-build:
+    name: Container build
+    needs: changes
+    if: needs.changes.outputs.container == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
 
       - name: Set up container builder
         uses: docker/setup-buildx-action@v3
-        with:
-          install: true
-          driver: docker-container
-          driver-opts: image=moby/buildkit:latest
 
-      # - name: Set up cross-platform builder
-      #   uses: docker/setup-qemu-action@v3
-      #   with:
-      #     platforms: all
-
-      - name: Build and Push
-        id: push
+      - name: Build image (no push)
         uses: docker/build-push-action@v4
         with:
           context: .
           file: Containerfile
-          build-args: |
-            VERSION=${{ env.version }}
-          push: true
-          tags: |
-            ${{ github.repository }}:latest
-            ${{ github.repository }}:${{ env.version }}
-            ${{ github.repository }}:${{ env.major }}
-            ${{ github.repository }}:${{ env.minor }}
-            ${{ env.REGISTRY }}/${{ github.repository }}:latest
-            ${{ env.REGISTRY }}/${{ github.repository }}:${{ env.version }}
-            ${{ env.REGISTRY }}/${{ github.repository }}:${{ env.major }}
-            ${{ env.REGISTRY }}/${{ github.repository }}:${{ env.minor }}
-          platforms: linux/amd64 # ,linux/arm64,linux/arm/v7
+          platforms: linux/amd64
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      - name: Verify published image
-        run: docker pull docker.io/${{ env.IMAGE_NAME }}:${{ env.version }}
+  workflow-lint:
+    name: Workflow YAML check
+    needs: changes
+    if: needs.changes.outputs.workflow == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
 
-      - name: Generate artifact attestation
-        uses: actions/attest-build-provenance@v1
-        with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-
-      - name: Create and push Git tag
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Validate workflow YAML files
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag ${{ env.version }}
-          git push origin ${{ env.version }}
+          ruby -ryaml -e 'Dir[".github/workflows/*.{yml,yaml}"].sort.each { |f| YAML.load_file(f); puts "OK: #{f}" }'
+
+  version-check:
+    name: Changelog version check
+    needs: changes
+    if: needs.changes.outputs.version == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate CHANGELOG.md version heading
+        shell: bash
+        run: |
+          heading=$(head -n 1 CHANGELOG.md)
+          if [[ ! "$heading" =~ ^##\ \[([0-9]+\.[0-9]+\.[0-9]+)\]$ ]]; then
+            echo "Error: First line of CHANGELOG.md must match '## [X.Y.Z]', got: $heading"
+            exit 1
+          fi
+          echo "Valid version heading: $heading"
+
+  ci:
+    name: ci
+    if: always()
+    needs:
+      - changes
+      - server-tests
+      - frontend-checks
+      - container-build
+      - workflow-lint
+      - version-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required job results
+        shell: bash
+        env:
+          RESULTS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          needs = json.loads(os.environ["RESULTS_JSON"])
+          failed = []
+          for name, info in sorted(needs.items()):
+              result = info.get("result")
+              print(f"{name}: {result}")
+              if result not in ("success", "skipped"):
+                  failed.append(f"{name} ({result})")
+
+          if failed:
+              print(f"CI failed: {', '.join(failed)}")
+              sys.exit(1)
+          print("All applicable CI checks passed.")
+          PY

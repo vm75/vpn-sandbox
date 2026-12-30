@@ -4,9 +4,13 @@ import signal
 from utils import log_ln, log_f, log_fatal, init_log, backup_resolv_conf, smart_args, add_signal_handler, signal_running
 import core
 from core import init_core, OpenVPNAction, WebServer, SHUTDOWN, VPN_UP, VPN_DOWN
-from actions import save_openvpn_spec, vpn_up, vpn_down, run_legacy_app_script, setup_apps_once
+from actions import save_openvpn_spec, vpn_up, vpn_down, setup_apps_once
 from modules import init_openvpn, init_wireguard, init_proxy_module, HttpProxy, SocksProxy, openvpn_shutdown, wireguard_shutdown, init_apps_module
 from webserver.webserver import start_webserver
+
+def handle_openvpn_script_down():
+    log_ln("Signaling vpn down to main process")
+    signal_running(core.ServerPidFile, VPN_DOWN)
 
 def one_time_setup(marker_file="/.initialized"):
     backup_resolv_conf()
@@ -43,11 +47,7 @@ def main():
             log_ln("Signaling vpn up to main process")
             signal_running(core.ServerPidFile, VPN_UP)
         elif script_type == "down":
-            if not core.Testing:
-                log_ln("Stopping apps script synchronously")
-                run_legacy_app_script("down")
-            log_ln("Signaling vpn down to main process")
-            signal_running(core.ServerPidFile, VPN_DOWN)
+            handle_openvpn_script_down()
         sys.exit(0)
         
     def handle_signal(sig):

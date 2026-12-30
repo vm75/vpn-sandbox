@@ -1,6 +1,9 @@
 import threading
 
 class Module:
+    def get_device(self):
+        return ""
+
     def register_routes(self, app):
         pass
     def is_running(self):

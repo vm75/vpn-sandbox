@@ -201,6 +201,9 @@ class WireguardModule(Module):
     def is_running(self):
         return is_tunnel_up()
 
+    def get_device(self):
+        return "wg0" if self.is_running() else ""
+
     def enable(self, start_now):
         wireguard_config.enabled = True
         save_config(ModuleName, wireguard_config.to_dict())
