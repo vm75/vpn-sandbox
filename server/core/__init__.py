@@ -113,10 +113,10 @@ def get_vpn_device():
     from .module import get_module
     if GlobalConfig.vpn_type == "OpenVPN":
         mod = get_module("openvpn")
-        if mod and mod.is_running():
-            return "tun0"
+        if mod:
+            return mod.get_device()
     elif GlobalConfig.vpn_type == "Wireguard":
         mod = get_module("wireguard")
-        if mod and mod.is_running():
-            return "wg0"
+        if mod:
+            return mod.get_device()
     return ""

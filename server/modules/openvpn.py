@@ -1,7 +1,7 @@
 import os
 import time
 import subprocess
-import json
+import threading
 import core
 from core import Module, get_config, save_config, register_module, get_db
 from utils import log_ln, log_f, log_error, file_exists, start_command, is_running, run_command, update_content
@@ -36,6 +36,10 @@ class OpenVPNConfig:
 
 openvpn_config = OpenVPNConfig()
 openvpn_cmd = None
+_state_lock = threading.RLock()
+_supervisor_thread = None
+_restart_requested = False
+_wake_event = threading.Event()
 config_file = ""
 auth_file = ""
 pid_file = ""
@@ -104,102 +108,140 @@ def delete_server(name):
     return None
 
 def save_ovpn_config():
-    global openvpn_cmd
     server = get_openvpn_server(openvpn_config.server_name)
     if not server:
-        return Exception("server not found")
-        
+        return False, Exception("server not found")
     ovpn = server.template
-    endpoint = None
-    for ep in server.endpoints:
-        if ep.get("name") == openvpn_config.server_endpoint:
-            endpoint = ep
-            break
-            
+    endpoint = next((ep for ep in server.endpoints if ep.get("name") == openvpn_config.server_endpoint), None)
     if not endpoint:
-        return Exception("endpoint not found")
-        
+        return False, Exception("endpoint not found")
     for k, v in endpoint.items():
         ovpn = ovpn.replace("{{" + k + "}}", str(v))
-        
     auth = f"{server.username}\n{server.password}\n"
-    
-    config_updated, _ = update_content(ovpn, config_file)
-    auth_updated, _ = update_content(auth, auth_file)
-    
-    if is_running(openvpn_cmd) and (config_updated or auth_updated):
-        log_ln("Configuration updated, restarting OpenVPN")
-        kill_openvpn()
-        if openvpn_cmd:
-            openvpn_cmd.wait()
-        import threading
-        threading.Thread(target=run_openvpn).start()
-        
-    return None
+    config_updated, err = update_content(ovpn, config_file)
+    if err:
+        return False, err
+    auth_updated, err = update_content(auth, auth_file)
+    return bool(config_updated or auth_updated), err
+
+def _terminate_process(proc, timeout=10.0):
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+def _wait_for_no_openvpn(timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        out, _ = run_command(False, "/usr/bin/pgrep", "-x", "openvpn")
+        if not out.strip():
+            return True
+        time.sleep(0.25)
+    run_command(False, "/usr/bin/pkill", "-9", "-x", "openvpn")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        out, _ = run_command(False, "/usr/bin/pgrep", "-x", "openvpn")
+        if not out.strip():
+            return True
+        time.sleep(0.25)
+    return False
 
 def kill_openvpn():
-    vpn_down()
+    with _state_lock:
+        proc = openvpn_cmd
+        thread = _supervisor_thread
+        _wake_event.set()
+    if proc is not None:
+        _terminate_process(proc)
     run_command(False, "/usr/bin/pkill", "-15", "-x", "openvpn")
+    if not _wait_for_no_openvpn():
+        log_ln("OpenVPN processes remain after termination")
+        return
+    if not thread or not thread.is_alive():
+        vpn_down()
+    if thread and thread is not threading.current_thread():
+        thread.join(timeout=12)
 
-def run_openvpn():
-    global openvpn_cmd
-    if is_running(openvpn_cmd) or not openvpn_config.enabled:
-        return
-        
-    save_ovpn_config()
-    
-    if not file_exists(config_file) or not file_exists(auth_file):
-        log_ln("VPN config/auth file(s) not found")
-        return
-        
+def _ensure_supervisor_locked():
+    global _supervisor_thread
+    if openvpn_config.enabled and (_supervisor_thread is None or not _supervisor_thread.is_alive()):
+        _supervisor_thread = threading.Thread(target=_supervisor_loop, daemon=True)
+        _supervisor_thread.start()
+
+def _supervisor_loop():
+    global openvpn_cmd, _restart_requested, _supervisor_thread
     import sys
-    exec_path = sys.executable
-    script_path = os.path.abspath(sys.argv[0])
-    
-    while openvpn_config.enabled:
-        retry_interval = str(openvpn_config.retry_interval)
-        log_ln("Starting OpenVPN")
-        openvpn_cmd, err = start_command(False, 
-            "openvpn",
-            "--client",
-            "--cd", core.VarDir,
-            "--config", config_file,
-            "--auth-user-pass", auth_file,
-            "--auth-nocache",
-            "--verb", str(openvpn_config.log_level),
-            "--log", log_file,
-            "--status", status_file, str(status_update_interval),
-            "--ping-restart", retry_interval,
-            "--connect-retry-max", "3",
-            "--script-security", "2",
-            "--setenv", "script_type", "up",
+    exec_path, script_path = sys.executable, os.path.abspath(sys.argv[0])
+    while True:
+        with _state_lock:
+            if not openvpn_config.enabled:
+                break
+            _wake_event.clear()
+            _restart_requested = False
+            retry = openvpn_config.retry_interval
+            log_level = openvpn_config.log_level
+            changed, err = save_ovpn_config()
+        if err or not file_exists(config_file) or not file_exists(auth_file):
+            log_ln(str(err or "VPN config/auth file(s) not found"))
+            _wake_event.wait(max(retry, 60))
+            continue
+        run_command(False, "/usr/bin/pkill", "-15", "-x", "openvpn")
+        if not _wait_for_no_openvpn():
+            log_ln("OpenVPN processes remain after termination; delaying launch")
+            _wake_event.wait(max(retry, 60))
+            continue
+        args = ["openvpn", "--client", "--cd", core.VarDir, "--config", config_file,
+            "--auth-user-pass", auth_file, "--auth-nocache", "--verb", str(log_level),
+            "--log", log_file, "--status", status_file, str(status_update_interval),
+            "--connect-retry-max", "3", "--script-security", "2",
             "--up", f"{exec_path} {script_path} tun up", "--up-delay",
-            "--setenv", "script_type", "down",
-            "--down", f"{exec_path} {script_path} tun down",
-            "--up-restart",
-            "--pull-filter", "ignore", "route-ipv6",
-            "--pull-filter", "ignore", "ifconfig-ipv6",
-            "--pull-filter", "ignore", "block-outside-dns",
-            "--redirect-gateway", "def1",
-            "--remote-cert-tls", "server",
-            "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC",
-            "--writepid", pid_file
-        )
-        
+            "--down", f"{exec_path} {script_path} tun down", "--up-restart",
+            "--pull-filter", "ignore", "route-ipv6", "--pull-filter", "ignore", "ifconfig-ipv6",
+            "--pull-filter", "ignore", "block-outside-dns", "--pull-filter", "ignore", "redirect-gateway",
+            "--remote-cert-tls", "server", "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-128-CBC",
+            "--writepid", pid_file]
+        if retry > 0:
+            args[args.index("--connect-retry-max"):args.index("--connect-retry-max")] = ["--ping-restart", str(retry)]
+        with _state_lock:
+            if not openvpn_config.enabled:
+                break
+            if _restart_requested:
+                continue
+            log_ln("Starting OpenVPN")
+            proc, err = start_command(False, *args)
+            openvpn_cmd = proc
         if err:
             log_ln(str(err))
-            sleep_for = max(openvpn_config.retry_interval, 60)
-            time.sleep(sleep_for)
         else:
-            if openvpn_cmd and openvpn_cmd.pid:
-                log_ln(f"OpenVPN started with pid {openvpn_cmd.pid}")
-            status = openvpn_cmd.wait() if openvpn_cmd else -1
+            if proc and proc.pid:
+                log_ln(f"OpenVPN started with pid {proc.pid}")
+            status = proc.wait() if proc else -1
             log_f(f"OpenVPN exited with status: {status}\n")
-            sleep_for = max(openvpn_config.retry_interval, 60)
-            time.sleep(sleep_for)
-            
-        if not openvpn_config.enabled:
+        with _state_lock:
+            if openvpn_cmd is proc:
+                openvpn_cmd = None
+            enabled, restart = openvpn_config.enabled, _restart_requested
+        if proc is not None:
+            vpn_down()
+        if not enabled:
             break
+        if not restart and not _wake_event.is_set():
+            _wake_event.wait(max(openvpn_config.retry_interval, 60))
+    with _state_lock:
+        if _supervisor_thread is threading.current_thread():
+            _supervisor_thread = None
+
+def get_active_device():
+    from actions.vpn_up import retrieve_openvpn_spec, _is_valid_interface_name
+    spec, _ = retrieve_openvpn_spec()
+    if spec is None:
+        return "tun0"
+    dev = spec.dev
+    return dev if _is_valid_interface_name(dev) else ""
 
 class OpenVPNModule(Module):
     def register_routes(self, app):
@@ -231,10 +273,10 @@ class OpenVPNModule(Module):
             return "", 200
 
     def is_running(self):
-        if not file_exists("/sys/class/net/tun0"):
+        dev = get_active_device()
+        if not dev or not file_exists(f"/sys/class/net/{dev}"):
             return False
-            
-        out, err = run_command(False, "/sbin/ip", "a", "show", "dev", "tun0")
+        out, err = run_command(False, "/sbin/ip", "a", "show", "dev", dev)
         if err or "state DOWN" in out:
             return False
             
@@ -258,21 +300,36 @@ class OpenVPNModule(Module):
             pass
         return False
 
+    def get_device(self):
+        return get_active_device() if self.is_running() else ""
+
     def enable(self, start_now):
-        openvpn_config.enabled = True
-        save_config(ModuleName, openvpn_config.to_dict())
-        if start_now:
-            import threading
-            threading.Thread(target=run_openvpn).start()
+        with _state_lock:
+            openvpn_config.enabled = True
+            save_config(ModuleName, openvpn_config.to_dict())
+            if start_now:
+                _wake_event.set()
+                _ensure_supervisor_locked()
             
     def disable(self, stop_now):
-        openvpn_config.enabled = False
-        save_config(ModuleName, openvpn_config.to_dict())
+        with _state_lock:
+            openvpn_config.enabled = False
+            save_config(ModuleName, openvpn_config.to_dict())
+            _wake_event.set()
         if stop_now:
             kill_openvpn()
             
     def restart(self):
-        kill_openvpn()
+        global _restart_requested
+        with _state_lock:
+            if not openvpn_config.enabled:
+                return
+            _restart_requested = True
+            _wake_event.set()
+            proc = openvpn_cmd
+            _ensure_supervisor_locked()
+        if proc:
+            _terminate_process(proc)
 
     def get_config(self, params):
         cfg = openvpn_config.to_dict()
@@ -283,19 +340,34 @@ class OpenVPNModule(Module):
         current = openvpn_config.to_dict()
         if current == config:
             return
-        openvpn_config.from_dict(config)
-        save_config(ModuleName, openvpn_config.to_dict())
-        save_ovpn_config()
-        
-        kill_openvpn()
-        import threading
-        threading.Thread(target=run_openvpn).start()
+        global _restart_requested
+        with _state_lock:
+            openvpn_config.from_dict(config)
+            save_config(ModuleName, openvpn_config.to_dict())
+            enabled = openvpn_config.enabled
+            if enabled:
+                save_ovpn_config()
+                _restart_requested = True
+                _wake_event.set()
+                proc = openvpn_cmd
+                _ensure_supervisor_locked()
+            else:
+                _restart_requested = False
+                _wake_event.set()
+                proc = None
+        if not enabled:
+            kill_openvpn()
+        elif proc:
+            _terminate_process(proc)
 
 def shutdown():
-    openvpn_config.enabled = False
+    with _state_lock:
+        openvpn_config.enabled = False
+        _wake_event.set()
+        thread = _supervisor_thread
     kill_openvpn()
-    if is_running(openvpn_cmd):
-        openvpn_cmd.wait()
+    if thread and thread is not threading.current_thread():
+        thread.join(timeout=10)
 
 def init_module():
     global config_file, auth_file, pid_file, log_file, status_file
@@ -316,5 +388,5 @@ def init_module():
     register_module(ModuleName, OpenVPNModule())
     
     if openvpn_config.enabled:
-        import threading
-        threading.Thread(target=run_openvpn).start()
+        with _state_lock:
+            _ensure_supervisor_locked()

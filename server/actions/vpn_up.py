@@ -1,8 +1,29 @@
 import os
 import json
+import ipaddress
+import re
+import threading
 from utils import log_ln, log_error, run_command, publish_event, Event
 import core
 from .apps import run_legacy_app_script, run_managed_apps_action
+
+_vpn_state_lock = threading.RLock()
+_active_net_spec = None
+
+def _is_valid_ipv4(addr):
+    try:
+        return ipaddress.ip_address(addr).version == 4
+    except (ValueError, TypeError):
+        return False
+
+def _is_valid_interface_name(dev):
+    return bool(dev and re.fullmatch(r"[A-Za-z0-9_.-]+", dev) and dev not in (".", ".."))
+
+def get_active_net_spec():
+    if _active_net_spec is not None:
+        return _active_net_spec
+    spec, _ = retrieve_openvpn_spec()
+    return spec
 
 class NetSpec:
     def __init__(self, dev="", domains=None, dns=None, vpn_gateway="", vpn_endpoint=""):
@@ -81,6 +102,12 @@ def set_vpn_output_firewall(command, dev, vpn_endpoint):
     run_command(False, command, "-A", "OUTPUT", "-j", "DROP")
 
 def vpn_up(net_spec=None):
+    global _active_net_spec
+    with _vpn_state_lock:
+        _vpn_up_locked(net_spec)
+
+def _vpn_up_locked(net_spec=None):
+    global _active_net_spec
     log_ln("VpnUp: Entry")
     
     if not net_spec:
@@ -88,6 +115,7 @@ def vpn_up(net_spec=None):
         if not net_spec:
             log_error("No openvpn spec found", err)
             return
+    _active_net_spec = net_spec
             
     sb = []
     if len(net_spec.domains) == 1:
@@ -112,16 +140,14 @@ def vpn_up(net_spec=None):
         log_error("Error updating /etc/resolv.conf", e)
         
     log_ln("Setting routes")
-    run_command(False, "/sbin/ip", "route", "del", "default")
-    
     if not net_spec.vpn_gateway:
-        run_command(False, "/sbin/ip", "route", "add", "default", "dev", net_spec.dev)
+        run_command(False, "/sbin/ip", "route", "replace", "default", "dev", net_spec.dev)
     else:
-        run_command(False, "/sbin/ip", "route", "add", "default", "via", net_spec.vpn_gateway, "dev", net_spec.dev)
+        run_command(False, "/sbin/ip", "route", "replace", "default", "via", net_spec.vpn_gateway, "dev", net_spec.dev)
         
-    if net_spec.vpn_endpoint:
+    if _is_valid_ipv4(net_spec.vpn_endpoint) and core.HostGateway:
         log_ln("host gateway: " + core.HostGateway)
-        run_command(False, "/sbin/ip", "route", "add", net_spec.vpn_endpoint, "via", core.HostGateway)
+        run_command(False, "/sbin/ip", "route", "replace", net_spec.vpn_endpoint, "via", core.HostGateway, "dev", "eth0")
         
     run_command(False, "/usr/sbin/iptables", "-F")
     run_command(False, "/usr/sbin/iptables", "-A", "INPUT", "-i", net_spec.dev, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT")

@@ -1,3 +1,6 @@
+## [0.6.1]
+* Fix OpenVPN disconnect cleanup, supervisor restarts, and tunnel device detection.
+
 ## [0.6.0]
 * Base the runtime image on FlareSolverr and consolidate the example Compose services with configurable host ports.
 
