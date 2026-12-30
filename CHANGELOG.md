@@ -1,3 +1,6 @@
+## [0.6.2]
+* Wire the `VERSION` build argument into the runtime image and daemon `/api/version` endpoint instead of hardcoding `dev`.
+
 ## [0.6.1]
 * Fix OpenVPN disconnect cleanup, supervisor restarts, and tunnel device detection.
 
